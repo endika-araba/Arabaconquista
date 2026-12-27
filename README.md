@@ -5,8 +5,11 @@ verdad** para competir entre usuarios reales (territorios, dueños, asedios y
 rankings). La app Android v2 se construye contra este contrato; no cambiar
 rutas ni campos sin actualizar la app.
 
-> Estado: corre **en local** en el VM. Todavía **no está en línea** (ver
-> `DESPLIEGUE.md` para el paso que falta).
+> Estado: desplegado en Render en
+> **https://arabaconquista.onrender.com** (repo GitHub
+> `endika-araba/arabaconquista`). La integración con **Strava está programada
+> y probada con un Strava simulado**, pero aún no funciona en real: faltan
+> las credenciales de la app de Strava de Endika (pasos en `DESPLIEGUE.md`).
 
 ## Stack elegido y por qué
 
@@ -35,6 +38,12 @@ Variables de entorno:
 | `PORT`    | `3000`                               | Puerto de escucha          |
 | `HOST`    | `0.0.0.0`                            | Interfaz de escucha        |
 | `DB_PATH` | `data/arabaconquista.db` (junto al código) | Fichero SQLite de datos |
+| `STRAVA_CLIENT_ID` | — (sin él, Strava desactivado) | Client ID de la app de Strava de Endika |
+| `STRAVA_CLIENT_SECRET` | — | Client Secret de esa app |
+| `STRAVA_VERIFY_TOKEN` | — | Palabra secreta inventada por Endika para verificar el webhook |
+| `STRAVA_REDIRECT_URI` | `https://arabaconquista.onrender.com` | URL pública base del servidor (de ella cuelgan el callback OAuth y el webhook) |
+| `SESSION_SECRET` | el Client Secret si no se define | Clave para firmar el `state` del OAuth de Strava |
+| `STRAVA_API_BASE` | `https://www.strava.com` | Solo para pruebas: permite apuntar a un Strava simulado |
 
 Con Docker:
 
@@ -73,6 +82,23 @@ Base `/api`, JSON. Salvo registro/login, todo requiere
   y ventana (`window_start`/`window_end`).
 - `GET /api/rankings?league=run|bike` → `{handle, territories,
   avg_days_held}` ordenado por territorios controlados en esa liga.
+- **Strava** (solo si están las variables `STRAVA_*`; si no, `503
+  strava_no_configurado` y el resto del servidor funciona igual):
+  - `GET /api/strava/connect` (con sesión) → `{url}` de autorización de
+    Strava (scope `read,activity:read_all`, `state` firmado con HMAC que
+    identifica al usuario y caduca a los 15 min).
+  - `GET /api/strava/callback` (público, vuelve Strava) → intercambia el
+    código, guarda la conexión y muestra una página HTML simple «Strava
+    conectado, ya puedes cerrar» con la atribución «Powered by Strava».
+  - `GET /api/strava/status` (con sesión) → `{enabled, connected,
+    athlete_name}`.
+  - `POST /api/strava/disconnect` (con sesión) → revoca en Strava si puede
+    y borra la conexión local.
+  - `GET /webhooks/strava` (público) → responde al desafío de Strava
+    (`hub.challenge`) si el `hub.verify_token` coincide con
+    `STRAVA_VERIFY_TOKEN`; si no, `403`.
+  - `POST /webhooks/strava` (público) → responde `200` enseguida y procesa
+    en segundo plano (ver la sección Strava).
 
 ## Motor (reglas oficiales; ligas run y bike totalmente separadas)
 
@@ -106,6 +132,51 @@ liga bike intacta. Se puede repetir con el servidor arrancado:
 ```bash
 node e2e.mjs            # usa una BD limpia: borra data/ antes si hace falta
 ```
+
+## Strava
+
+Para quien ya corre con Strava (y su reloj vuelca allí), las actividades
+entran solas, sin grabar desde la app:
+
+- **Conexión**: el usuario pulsa «Conectar con Strava» en la app → se abre
+  la autorización de Strava en el navegador → el servidor guarda en
+  `strava_connections` solo lo necesario (id y nombre del atleta y los
+  tokens; el access token se refresca solo al caducar). No se guarda nada
+  más de su cuenta de Strava.
+- **Webhook**: al arrancar, el servidor comprueba si existe la suscripción
+  de webhook de su app de Strava apuntando a
+  `<URL pública>/webhooks/strava` y la crea si falta (Strava solo permite
+  una por app; si hay otra con otra URL, avisa en el log y no la toca).
+- **Importación**: en los eventos create/update se descarga la actividad de
+  la API de Strava, se decodifica su polyline y se calculan los metros
+  dentro de cada territorio (centro+radio, troceando los segmentos en
+  ≤ 20 m). El ritmo dentro es el ritmo medio en movimiento de la actividad
+  (el tiempo dentro se reparte en proporción a la distancia dentro). La
+  actividad se guarda con `source = 'strava'` y pasa por **el mismo motor**
+  de conquista que las de la app. Deportes sin liga (nadar, andar…) se
+  ignoran; Run/TrailRun cuentan como `run` y Ride/Gravel/MTB/eBike como
+  `bike`. Un update reimporta: retira la versión anterior y la vuelve a
+  meter.
+- **Borrado en Strava**: el evento delete retira la actividad y sus
+  pasadas, y cada territorio tocado se **reevalúa repitiendo en orden
+  cronológico las pasadas que quedan** con las mismas reglas (así la
+  propiedad queda como si esa actividad nunca hubiera contado).
+- Eventos de atletas sin conexión en la app: se ignoran.
+
+**Probado** (con `node strava-test.mjs`, contra un Strava simulado local,
+sin credenciales reales): desafío del webhook bueno y malo,
+auto-suscripción al arrancar, flujo OAuth completo (connect → callback →
+conexión guardada y nombre de atleta), importación desde polyline con
+pasada en Antezana, conquista con 3 actividades, borrado con reevaluación
+a neutral, evento de atleta desconocido ignorado, desconexión con
+revocación, y que sin variables `STRAVA_*` el servidor arranca y responde
+`503` en lo de Strava sin romperse. La prueba e2e anterior (`e2e.mjs`)
+sigue pasando entera.
+
+**No probado** (imposible sin las credenciales reales): el circuito
+completo contra el Strava de verdad — crear la app en
+strava.com/settings/api, pegar las claves en Render y conectar una cuenta
+real. Los pasos exactos para Endika están en `DESPLIEGUE.md`.
 
 ## Límites honestos del piloto
 
