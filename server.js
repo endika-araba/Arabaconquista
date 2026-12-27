@@ -10,9 +10,11 @@
  * Contrato API: ver README.md. No cambiar las rutas ni los campos sin
  * actualizar la app Android, que se construye contra este contrato.
  *
- * Strava (opcional): si faltan STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET /
- * STRAVA_VERIFY_TOKEN, todo lo de Strava queda desactivado y el resto del
- * servidor funciona igual. Ver README.md y DESPLIEGUE.md.
+ * Strava (opcional): las credenciales salen de las variables de entorno
+ * STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET / STRAVA_VERIFY_TOKEN o, si no
+ * hay, de las que el dueño guardó una sola vez desde la propia app (tabla
+ * app_config). Sin credenciales, todo lo de Strava queda desactivado y el
+ * resto del servidor funciona igual. Ver README.md y DESPLIEGUE.md.
  */
 
 const http = require('node:http');
@@ -26,17 +28,20 @@ const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'arabaconqui
 require('node:fs').mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 // --------------------------------------------------------------------- Strava
-// Credenciales de la app de Strava de Endika (strava.com/settings/api), por
-// variables de entorno. STRAVA_REDIRECT_URI aquí es la URL pública base del
+// Credenciales de la app de Strava de Endika (strava.com/settings/api).
+// Configuración efectiva: primero las variables de entorno STRAVA_CLIENT_ID
+// / STRAVA_CLIENT_SECRET / STRAVA_VERIFY_TOKEN; si faltan, los valores que
+// el dueño guardó desde la propia app (tabla app_config, más abajo).
+// STRAVA_REDIRECT_URI aquí es la URL pública base del
 // servidor (sin barra final); de ella cuelgan /api/strava/callback y
 // /webhooks/strava. STRAVA_API_BASE solo se toca en pruebas (mock local).
-const STRAVA_CLIENT_ID = process.env.STRAVA_CLIENT_ID || '';
-const STRAVA_CLIENT_SECRET = process.env.STRAVA_CLIENT_SECRET || '';
-const STRAVA_VERIFY_TOKEN = process.env.STRAVA_VERIFY_TOKEN || '';
-const STRAVA_ENABLED = !!(STRAVA_CLIENT_ID && STRAVA_CLIENT_SECRET && STRAVA_VERIFY_TOKEN);
+const ENV_STRAVA = {
+  client_id: process.env.STRAVA_CLIENT_ID || '',
+  client_secret: process.env.STRAVA_CLIENT_SECRET || '',
+  verify_token: process.env.STRAVA_VERIFY_TOKEN || '',
+};
 const STRAVA_API_BASE = (process.env.STRAVA_API_BASE || 'https://www.strava.com').replace(/\/+$/, '');
 const PUBLIC_BASE = (process.env.STRAVA_REDIRECT_URI || 'https://arabaconquista.onrender.com').replace(/\/+$/, '');
-const SESSION_SECRET = process.env.SESSION_SECRET || STRAVA_CLIENT_SECRET || 'arabaconquista-piloto-secreto-local';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WINDOW_MS = 30 * DAY_MS;
@@ -121,6 +126,11 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_passes_lookup
     ON passes (league, territory_id, user_id, ts);
+  CREATE TABLE IF NOT EXISTS app_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS strava_connections (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
     athlete_id INTEGER NOT NULL,
@@ -144,6 +154,50 @@ db.exec(`
   const cols = db.prepare('PRAGMA table_info(activities)').all().map(r => r.name);
   if (!cols.includes('source')) db.exec("ALTER TABLE activities ADD COLUMN source TEXT NOT NULL DEFAULT 'app'");
   if (!cols.includes('external_id')) db.exec('ALTER TABLE activities ADD COLUMN external_id TEXT');
+}
+
+// ------------------------------------------------- configuración de la app
+// app_config guarda ajustes que se configuran una sola vez desde la app
+// (hoy: las credenciales de Strava). Así Endika no tiene que tocar la
+// consola de Render: pega los códigos en la app y quedan aquí guardados.
+function dbConfig(key) {
+  const row = db.prepare('SELECT value FROM app_config WHERE key = ?').get(key);
+  return row ? row.value : '';
+}
+function setDbConfig(key, value) {
+  db.prepare(`INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+    .run(key, value, Date.now());
+}
+// Configuración efectiva de Strava: variables de entorno primero; si no
+// hay, lo guardado en app_config. Se lee en cada uso, así un cambio en
+// caliente (configurar desde la app) vale sin reiniciar el servidor.
+function stravaConfig() {
+  return {
+    client_id: ENV_STRAVA.client_id || dbConfig('strava_client_id'),
+    client_secret: ENV_STRAVA.client_secret || dbConfig('strava_client_secret'),
+    verify_token: ENV_STRAVA.verify_token || dbConfig('strava_verify_token'),
+  };
+}
+function stravaEnabled() {
+  const c = stravaConfig();
+  return !!(c.client_id && c.client_secret && c.verify_token);
+}
+function stravaSavedInDb() {
+  return !!(dbConfig('strava_client_id') && dbConfig('strava_client_secret') && dbConfig('strava_verify_token'));
+}
+function sessionSecret() {
+  return process.env.SESSION_SECRET || stravaConfig().client_secret || 'arabaconquista-piloto-secreto-local';
+}
+function firstUserId() {
+  const row = db.prepare('SELECT MIN(id) AS id FROM users').get();
+  return row ? row.id : null;
+}
+// ¿Puede este usuario hacer la configuración inicial de Strava? Solo el
+// primer usuario registrado (el dueño, Endika), solo si Strava aún no
+// está activo y aún no hay configuración guardada en app_config.
+function stravaCanSetup(userId) {
+  return !stravaEnabled() && !stravaSavedInDb() && firstUserId() === userId;
 }
 
 // ------------------------------------------------------------------ utilidades
@@ -326,13 +380,13 @@ function validateActivity(body) {
 // que nadie pueda conectar su Strava a la cuenta de otro. Caduca a los 15 min.
 function signState(userId) {
   const payload = Buffer.from(JSON.stringify({ u: userId, t: Date.now() })).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 function verifyState(state) {
   const parts = String(state || '').split('.');
   if (parts.length !== 2) return null;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(parts[0]).digest('base64url');
+  const expected = crypto.createHmac('sha256', sessionSecret()).update(parts[0]).digest('base64url');
   const a = Buffer.from(parts[1]); const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
@@ -371,18 +425,20 @@ const StravaApi = {
     return res.json().catch(() => ({}));
   },
   async listSubscriptions() {
-    const q = new URLSearchParams({ client_id: STRAVA_CLIENT_ID, client_secret: STRAVA_CLIENT_SECRET });
+    const cfg = stravaConfig();
+    const q = new URLSearchParams({ client_id: cfg.client_id, client_secret: cfg.client_secret });
     const res = await fetch(`${STRAVA_API_BASE}/api/v3/push_subscriptions?${q}`);
     if (!res.ok) throw new Error(`strava_subs_http_${res.status}`);
     return res.json();
   },
   async createSubscription(callbackUrl) {
+    const cfg = stravaConfig();
     const res = await fetch(`${STRAVA_API_BASE}/api/v3/push_subscriptions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
-        client_id: STRAVA_CLIENT_ID, client_secret: STRAVA_CLIENT_SECRET,
-        callback_url: callbackUrl, verify_token: STRAVA_VERIFY_TOKEN,
+        client_id: cfg.client_id, client_secret: cfg.client_secret,
+        callback_url: callbackUrl, verify_token: cfg.verify_token,
       }).toString(),
     });
     if (!res.ok) throw new Error(`strava_subs_crear_http_${res.status}`);
@@ -408,8 +464,9 @@ function saveStravaConnection(userId, tok) {
 // Devuelve un access_token válido, refrescándolo si caduca en < 2 minutos.
 async function validStravaToken(conn) {
   if (conn.expires_at * 1000 > Date.now() + 120_000) return conn.access_token;
+  const cfg = stravaConfig();
   const tok = await StravaApi.tokenRequest({
-    client_id: STRAVA_CLIENT_ID, client_secret: STRAVA_CLIENT_SECRET,
+    client_id: cfg.client_id, client_secret: cfg.client_secret,
     grant_type: 'refresh_token', refresh_token: conn.refresh_token,
   });
   db.prepare(`UPDATE strava_connections
@@ -544,7 +601,7 @@ async function processStravaEvent(ev) {
 // apuntando a nuestro /webhooks/strava, si no existe ya. Strava solo permite
 // UNA suscripción por app: si hay una con otra URL, se avisa y no se toca.
 async function ensureStravaSubscription() {
-  if (!STRAVA_ENABLED) { console.log('Strava: desactivado (faltan STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET / STRAVA_VERIFY_TOKEN)'); return; }
+  if (!stravaEnabled()) { console.log('Strava: desactivado (faltan credenciales: ni variables de entorno ni configuración guardada desde la app)'); return; }
   const callback = `${PUBLIC_BASE}/webhooks/strava`;
   try {
     const subs = await StravaApi.listSubscriptions();
@@ -647,15 +704,16 @@ const server = http.createServer(async (req, res) => {
 
     // ---- Strava: rutas públicas (callback OAuth y webhook)
     if (req.method === 'GET' && p === '/api/strava/callback') {
-      if (!STRAVA_ENABLED) return sendHtml(res, 503, 'Strava no disponible', 'Strava aún no está activado en el servidor. Vuelve a la app y avísanos.');
+      if (!stravaEnabled()) return sendHtml(res, 503, 'Strava no disponible', 'Strava aún no está activado en el servidor. Vuelve a la app y avísanos.');
       const code = url.searchParams.get('code');
       const userId = verifyState(url.searchParams.get('state'));
       if (!code || !userId) {
         return sendHtml(res, 400, 'Enlace no válido', 'El enlace de conexión no es válido o ha caducado. Vuelve a la app y pulsa «Conectar con Strava» otra vez.');
       }
       try {
+        const cfg = stravaConfig();
         const tok = await StravaApi.tokenRequest({
-          client_id: STRAVA_CLIENT_ID, client_secret: STRAVA_CLIENT_SECRET,
+          client_id: cfg.client_id, client_secret: cfg.client_secret,
           code, grant_type: 'authorization_code',
         });
         if (!tok.access_token || !tok.athlete) throw new Error('respuesta_incompleta');
@@ -668,9 +726,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && p === '/webhooks/strava') {
       // Desafío de verificación de la suscripción de Strava.
-      if (STRAVA_ENABLED
+      if (stravaEnabled()
         && url.searchParams.get('hub.mode') === 'subscribe'
-        && url.searchParams.get('hub.verify_token') === STRAVA_VERIFY_TOKEN) {
+        && url.searchParams.get('hub.verify_token') === stravaConfig().verify_token) {
         return sendJson(res, 200, { 'hub.challenge': url.searchParams.get('hub.challenge') || '' });
       }
       return sendJson(res, 403, { error: 'verificacion_invalida' });
@@ -680,7 +738,7 @@ const server = http.createServer(async (req, res) => {
       const ev = await readBody(req).catch(() => null);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end('{"ok":true}');
-      if (STRAVA_ENABLED && ev) setImmediate(() => {
+      if (stravaEnabled() && ev) setImmediate(() => {
         processStravaEvent(ev).catch(e => console.error('Strava webhook:', e.message));
       });
       return;
@@ -692,9 +750,9 @@ const server = http.createServer(async (req, res) => {
 
     // ---- Strava: rutas con sesión de la app
     if (req.method === 'GET' && p === '/api/strava/connect') {
-      if (!STRAVA_ENABLED) return sendJson(res, 503, { error: 'strava_no_configurado: Strava aún no está activado en el servidor' });
+      if (!stravaEnabled()) return sendJson(res, 503, { error: 'strava_no_configurado: Strava aún no está activado en el servidor' });
       const q = new URLSearchParams({
-        client_id: STRAVA_CLIENT_ID,
+        client_id: stravaConfig().client_id,
         response_type: 'code',
         redirect_uri: `${PUBLIC_BASE}/api/strava/callback`,
         approval_prompt: 'auto',
@@ -704,9 +762,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { url: `${STRAVA_API_BASE}/oauth/authorize?${q}` });
     }
     if (req.method === 'GET' && p === '/api/strava/status') {
-      const conn = STRAVA_ENABLED ? getStravaConnection(user.id) : null;
+      const conn = stravaEnabled() ? getStravaConnection(user.id) : null;
       return sendJson(res, 200, {
-        enabled: STRAVA_ENABLED,
+        enabled: stravaEnabled(),
         connected: !!conn,
         athlete_name: conn ? conn.athlete_name : null,
       });
@@ -723,6 +781,44 @@ const server = http.createServer(async (req, res) => {
         db.prepare('DELETE FROM strava_connections WHERE user_id = ?').run(user.id);
       }
       return sendJson(res, 200, { ok: true, connected: false });
+    }
+
+    // Configuración inicial de Strava desde la propia app: el dueño pega
+    // una sola vez el Client ID, el Client Secret y una palabra secreta
+    // inventada, y quedan guardados en app_config. Así no hay que tocar
+    // la consola de Render. Una vez guardada, la API no la sobrescribe:
+    // para cambiarla hay que borrar las filas strava_* de app_config a
+    // mano en el servidor (ver DESPLIEGUE.md).
+    if (req.method === 'GET' && p === '/api/strava/config-status') {
+      return sendJson(res, 200, { configured: stravaEnabled(), can_setup: stravaCanSetup(user.id) });
+    }
+    if (req.method === 'POST' && p === '/api/strava/config') {
+      if (stravaSavedInDb() || stravaEnabled()) {
+        return sendJson(res, 409, { error: 'config_ya_guardada: Strava ya está configurado y no se puede cambiar desde la app' });
+      }
+      if (!stravaCanSetup(user.id)) {
+        return sendJson(res, 403, { error: 'config_no_permitida: solo el primer usuario registrado (el dueño) puede activar Strava' });
+      }
+      const body = await readBody(req);
+      const clientId = body.client_id == null ? '' : String(body.client_id).trim();
+      const clientSecret = typeof body.client_secret === 'string' ? body.client_secret.trim() : '';
+      const verifyToken = typeof body.verify_token === 'string' ? body.verify_token.trim() : '';
+      if (!/^\d+$/.test(clientId)) {
+        return sendJson(res, 400, { error: 'config_invalida: el Client ID de Strava tiene que ser solo números' });
+      }
+      if (clientSecret.length < 8) {
+        return sendJson(res, 400, { error: 'config_invalida: el Client Secret es demasiado corto: revisa que lo has copiado entero' });
+      }
+      if (verifyToken.length < 8) {
+        return sendJson(res, 400, { error: 'config_invalida: la palabra secreta tiene que tener al menos 8 caracteres' });
+      }
+      setDbConfig('strava_client_id', clientId);
+      setDbConfig('strava_client_secret', clientSecret);
+      setDbConfig('strava_verify_token', verifyToken);
+      console.log(`Strava: configuración guardada desde la app por el usuario ${user.id}; intentando la suscripción de webhook`);
+      // En segundo plano: si Strava tarda o falla, la respuesta no se bloquea.
+      setImmediate(() => { ensureStravaSubscription().catch(e => console.error('Strava suscripción:', e.message)); });
+      return sendJson(res, 200, { ok: true, configured: true });
     }
 
     if (req.method === 'GET' && p === '/api/territories') {

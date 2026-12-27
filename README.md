@@ -9,7 +9,9 @@ rutas ni campos sin actualizar la app.
 > **https://arabaconquista.onrender.com** (repo GitHub
 > `endika-araba/arabaconquista`). La integración con **Strava está programada
 > y probada con un Strava simulado**, pero aún no funciona en real: faltan
-> las credenciales de la app de Strava de Endika (pasos en `DESPLIEGUE.md`).
+> las credenciales de la app de Strava de Endika, que desde la v8 de la app
+> se pegan una sola vez dentro de la propia app (sin tocar Render; pasos
+> en `DESPLIEGUE.md`).
 
 ## Stack elegido y por qué
 
@@ -38,9 +40,9 @@ Variables de entorno:
 | `PORT`    | `3000`                               | Puerto de escucha          |
 | `HOST`    | `0.0.0.0`                            | Interfaz de escucha        |
 | `DB_PATH` | `data/arabaconquista.db` (junto al código) | Fichero SQLite de datos |
-| `STRAVA_CLIENT_ID` | — (sin él, Strava desactivado) | Client ID de la app de Strava de Endika |
-| `STRAVA_CLIENT_SECRET` | — | Client Secret de esa app |
-| `STRAVA_VERIFY_TOKEN` | — | Palabra secreta inventada por Endika para verificar el webhook |
+| `STRAVA_CLIENT_ID` | — (sin él, Strava desactivado) | Client ID de la app de Strava de Endika. Opcional: si no está, vale el guardado desde la app (tabla `app_config`) |
+| `STRAVA_CLIENT_SECRET` | — | Client Secret de esa app (misma nota) |
+| `STRAVA_VERIFY_TOKEN` | — | Palabra secreta inventada por Endika para verificar el webhook (misma nota) |
 | `STRAVA_REDIRECT_URI` | `https://arabaconquista.onrender.com` | URL pública base del servidor (de ella cuelgan el callback OAuth y el webhook) |
 | `SESSION_SECRET` | el Client Secret si no se define | Clave para firmar el `state` del OAuth de Strava |
 | `STRAVA_API_BASE` | `https://www.strava.com` | Solo para pruebas: permite apuntar a un Strava simulado |
@@ -82,8 +84,18 @@ Base `/api`, JSON. Salvo registro/login, todo requiere
   y ventana (`window_start`/`window_end`).
 - `GET /api/rankings?league=run|bike` → `{handle, territories,
   avg_days_held}` ordenado por territorios controlados en esa liga.
-- **Strava** (solo si están las variables `STRAVA_*`; si no, `503
+- **Strava** (solo si hay credenciales, por variables `STRAVA_*` o
+  guardadas desde la app en `app_config`; si no, `503
   strava_no_configurado` y el resto del servidor funciona igual):
+  - `GET /api/strava/config-status` (con sesión) → `{configured,
+    can_setup}`. `can_setup` solo es `true` para el primer usuario
+    registrado (el dueño) y solo si aún no hay configuración guardada.
+  - `POST /api/strava/config` (con sesión, solo si `can_setup`)
+    `{client_id, client_secret, verify_token}` → guarda las credenciales
+    en `app_config` y dispara la creación de la suscripción de webhook.
+    Una vez guardada no se puede sobrescribir por API (`409
+    config_ya_guardada`); un segundo usuario recibe `403
+    config_no_permitida` y datos mal formados, `400 config_invalida`.
   - `GET /api/strava/connect` (con sesión) → `{url}` de autorización de
     Strava (scope `read,activity:read_all`, `state` firmado con HMAC que
     identifica al usuario y caduca a los 15 min).
@@ -95,8 +107,8 @@ Base `/api`, JSON. Salvo registro/login, todo requiere
   - `POST /api/strava/disconnect` (con sesión) → revoca en Strava si puede
     y borra la conexión local.
   - `GET /webhooks/strava` (público) → responde al desafío de Strava
-    (`hub.challenge`) si el `hub.verify_token` coincide con
-    `STRAVA_VERIFY_TOKEN`; si no, `403`.
+    (`hub.challenge`) si el `hub.verify_token` coincide con el verify
+    token configurado; si no, `403`.
   - `POST /webhooks/strava` (público) → responde `200` enseguida y procesa
     en segundo plano (ver la sección Strava).
 

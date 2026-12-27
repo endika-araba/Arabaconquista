@@ -5,10 +5,11 @@
 `endika-araba/arabaconquista`). Lo que sigue más abajo sobre Render y
 GitHub queda como registro de cómo se hizo.
 
-**Lo único que falta para que Strava funcione de verdad** son dos pasos
-cortos de Endika (sección «Strava» al final): crear su app en Strava y
-pegar tres claves en Render. El código ya está listo y probado con un
-Strava simulado.
+**Lo único que falta para que Strava funcione de verdad** es que Endika
+pegue sus códigos de Strava **dentro de la propia app** (versión 8, en
+«Jugar con otros»): su app de Strava ya está creada (Client ID 313949) y
+ya NO hay que tocar Render para esto. El código está listo y probado con
+un Strava simulado, incluida la configuración desde la app.
 
 ## La opción gratuita recomendada: Render (plan gratis)
 
@@ -65,51 +66,60 @@ docker build -t arabaconquista-piloto . && docker run -p 3000:3000 -v arabaconqu
 Variables: `PORT` (defecto 3000), `HOST` (defecto `0.0.0.0`), `DB_PATH`
 (defecto `data/arabaconquista.db`).
 
-## Strava: los dos pasos que faltan (Endika, desde el móvil)
+## Strava: el único paso que falta (Endika, desde el móvil)
 
 El código de Strava ya está en el servidor y probado con un Strava
-simulado. Para encenderlo de verdad solo faltan tus claves, porque la app
-de Strava tiene que ser tuya. Son dos pasos, unos 5 minutos en total, y no
-hay que pagar nada.
+simulado. Para encenderlo de verdad solo faltan tus códigos, porque la
+app de Strava tiene que ser tuya. **Ya no hay que tocar Render**: desde
+la versión 8 de la app, los códigos se pegan una sola vez dentro de la
+propia app y el servidor los guarda.
 
-### Paso 1: crear tu app en Strava
+### Paso 1: tu app en Strava (HECHO)
 
-1. En el navegador del móvil entra en **strava.com/settings/api** e inicia
-   sesión con tu cuenta de Strava de siempre.
-2. Rellena el formulario de crear aplicación:
-   - **Application Name**: `ArabaConquista`
-   - **Category**: elige la que salga parecida a «Juegos» o «Social» (si
-     dudas, la primera opción vale).
-   - **Website**: `arabaconquista.onrender.com`
-   - **Authorization Callback Domain**: `arabaconquista.onrender.com`
-     (solo el dominio, sin `https://` ni nada detrás).
-   - Marca la casilla de que aceptas las normas y pulsa **Create**.
-3. Strava te mostrará tu app con dos datos: **Client ID** (un número) y
-   **Client Secret** (una clave larga; pulsa «Show» para verla). Déjalos a
-   mano para el paso 2. **No los mandes por WhatsApp**: se pegan solo en
-   Render, en el paso siguiente.
+Tu app de Strava ya está creada: **Client ID 313949**, con Website y
+Authorization Callback Domain en `arabaconquista.onrender.com`. Nada que
+hacer aquí, salvo tener a mano el **Client Secret** (en
+**strava.com/settings/api**, pulsa «Mostrar» para verlo). **No lo mandes
+por WhatsApp**: se pega solo dentro de la app, en el paso 2.
 
-### Paso 2: pegar las claves en Render
+### Paso 2: pegar los códigos en la app ArabaConquista (v8)
 
-1. Entra en **render.com**, inicia sesión y abre tu servicio
-   **arabaconquista**.
-2. En el menú del servicio, entra en **Environment**.
-3. Añade estas tres variables, una a una, con **Add Environment Variable**:
-   - `STRAVA_CLIENT_ID` → el número del paso 1.
-   - `STRAVA_CLIENT_SECRET` → la clave larga del paso 1.
-   - `STRAVA_VERIFY_TOKEN` → **inventa tú una palabra o frase secreta**
-     (larga, como una contraseña más; vale por ejemplo varias palabras
-     juntas sin espacios). Es una clave que solo conocen tu servidor y
-     Strava; no tiene que coincidir con nada que ya tengas.
-4. Pulsa **Save Changes**. Render reiniciará el servidor solo; al arrancar,
-   él mismo crea la suscripción de avisos con Strava (queda registrado en
-   el log del servicio, en **Logs**: busca «Strava: suscripción de webhook
-   creada»).
+1. Abre la app y entra en **Yo → Jugar con otros**, con tu cuenta
+   iniciada (tu usuario es el primero que se registró, el dueño: solo a
+   ti te sale el formulario).
+2. En la tarjeta de **Strava** verás el formulario de activación, con
+   tres campos:
+   - **Client ID de Strava**: `313949`
+   - **Client Secret de Strava**: el código largo del paso 1.
+   - **Inventa una palabra secreta**: una palabra o frase larga que
+     inventes tú (mínimo 8 caracteres). Es una clave que solo conocen tu
+     servidor y Strava; no tiene que coincidir con nada que ya tengas.
+3. Pulsa **«Guardar y activar Strava»**. La app te dirá «Strava
+   activado» y el servidor crea solo la suscripción de avisos con
+   Strava.
 
-### Paso 3: avisar a Muse
+### Paso 3: conectar tu Strava y avisar a Muse
 
-Cuando esté guardado, di por WhatsApp: **«Strava pegado»**. Muse
-comprobará que el servidor ve las claves, y con la nueva versión de la app
-solo tendrás que entrar en «Jugar con otros» y pulsar **«Conectar con
-Strava»** una vez. A partir de ahí, cada salida que suba a tu Strava
-contará sola en el mapa.
+Con Strava ya activado, en la misma tarjeta pulsa **«Conectar con
+Strava»** una vez y acepta la autorización en el navegador. A partir de
+ahí, cada salida que suba a tu Strava contará sola en el mapa. Cuando lo
+tengas, di por WhatsApp: **«Strava pegado»** y Muse comprobará que el
+servidor lo ha cogido bien.
+
+### Notas honestas sobre cómo se guardan los códigos
+
+- Los códigos viajan por HTTPS y el servidor los guarda en su base de
+  datos SQLite (tabla `app_config`). Es una **solución de piloto**:
+  cómoda y suficiente para jugar con amigos, pero si el proyecto crece
+  habrá que pasar las credenciales a variables de entorno del servidor
+  (la opción «seria»), que el servidor sigue aceptando y tienen
+  prioridad sobre las guardadas en la app.
+- Una vez guardados, **no se pueden cambiar desde la app** (la API lo
+  rechaza a propósito). Para cambiarlos hay que borrar a mano en el
+  servidor las filas `strava_client_id`, `strava_client_secret` y
+  `strava_verify_token` de la tabla `app_config`, y la app volverá a
+  mostrar el formulario al dueño.
+- Recuerda la pega del plan gratis de Render: si el servidor se
+  reinicia, la base de datos se pierde y habría que pegar los códigos
+  otra vez (y volver a crear las cuentas). Es el límite ya conocido del
+  piloto gratuito.
