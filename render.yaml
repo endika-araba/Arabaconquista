@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: arabaconquista
+    runtime: node
+    plan: free
+    buildCommand: "echo sin dependencias que instalar"
+    startCommand: "node server.js"
+    envVars:
+      - key: NODE_VERSION
+        value: "24"

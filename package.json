@@ -1,0 +1,1 @@
+{"description":"Servidor piloto mínimo de ArabaConquista (cero dependencias, Node.js nativo)","engines":{"node":">=22"},"main":"server.js","name":"arabaconquista-piloto","private":true,"scripts":{"start":"node server.js","test:e2e":"node e2e.mjs"},"version":"0.1.0"}
