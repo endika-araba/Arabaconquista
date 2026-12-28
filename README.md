@@ -39,7 +39,9 @@ Variables de entorno:
 |-----------|--------------------------------------|----------------------------|
 | `PORT`    | `3000`                               | Puerto de escucha          |
 | `HOST`    | `0.0.0.0`                            | Interfaz de escucha        |
-| `DB_PATH` | `data/arabaconquista.db` (junto al código) | Fichero SQLite de datos |
+| `DB_PATH` | `data/arabaconquista.db` (junto al código) | Fichero SQLite de datos (base local; queda aparcada si se activa Turso) |
+| `TURSO_URL` | — (sin él, base local) | Dirección de la base duradera en Turso (`libsql://...`). Opcional: si no está, vale la guardada desde la app (tabla `app_config`) |
+| `TURSO_TOKEN` | — | Token de acceso de esa base (misma nota) |
 | `STRAVA_CLIENT_ID` | — (sin él, Strava desactivado) | Client ID de la app de Strava de Endika. Opcional: si no está, vale el guardado desde la app (tabla `app_config`) |
 | `STRAVA_CLIENT_SECRET` | — | Client Secret de esa app (misma nota) |
 | `STRAVA_VERIFY_TOKEN` | — | Palabra secreta inventada por Endika para verificar el webhook (misma nota) |
@@ -111,6 +113,31 @@ Base `/api`, JSON. Salvo registro/login, todo requiere
     token configurado; si no, `403`.
   - `POST /webhooks/strava` (público) → responde `200` enseguida y procesa
     en segundo plano (ver la sección Strava).
+- **Base de datos duradera (Turso)**: la SQLite local se pierde en cada
+  redespliegue de Render gratis. Si hay credenciales de Turso (variables
+  `TURSO_URL`/`TURSO_TOKEN` o guardadas desde la app en `app_config`),
+  TODAS las tablas viven en Turso (API HTTP `/v2/pipeline`, sin
+  dependencias) y la local queda aparcada. Al activarla se crea el
+  esquema allí, se copian los datos locales que falten y el cambio es en
+  caliente. Endpoints:
+  - `GET /api/db/status` (público) → `{configured, users_exist,
+    backend}`: lo usa la app para saber si el servidor está configurado
+    aunque la sesión guardada ya no valga.
+  - `GET /api/db/config-status` (con sesión) → `{configured, can_setup,
+    backend}`; `can_setup` solo para el primer usuario (el dueño) y solo
+    si Turso aún no está activo.
+  - `POST /api/db/config` (con sesión, solo si `can_setup`)
+    `{turso_url, turso_token}` → valida conectando, migra, copia y
+    activa. Ya activa → `409 db_ya_configurada`; otro usuario → `403
+    db_config_no_permitida`; datos malos o base inalcanzable → `400
+    config_invalida`.
+  - `POST /api/db/restore` (público, SIN sesión) `{turso_url,
+    turso_token, strava?}` → restauración del dueño: solo se acepta si
+    el servidor está en modo local y no existe NINGÚN usuario registrado
+    (`403 restauracion_no_permitida` si hay cuentas; `409
+    db_ya_configurada` si ya está activa). Conecta con Turso y, si se
+    manda `strava` y la base duradera aún no tiene esa configuración, la
+    guarda también. Responde `{ok, configured, users_exist}`.
 
 ## Motor (reglas oficiales; ligas run y bike totalmente separadas)
 

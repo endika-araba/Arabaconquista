@@ -5,10 +5,19 @@
  * Stack: Node.js >= 22, solo módulos nativos:
  *   - node:http          servidor HTTP
  *   - node:crypto        scrypt (hash de contraseñas) + tokens aleatorios
- *   - node:sqlite        persistencia SQLite (DatabaseSync)
+ *   - node:sqlite        persistencia SQLite local (DatabaseSync)
+ *   - fetch nativo       cliente HTTP de Turso (libSQL) y de Strava
  *
  * Contrato API: ver README.md. No cambiar las rutas ni los campos sin
  * actualizar la app Android, que se construye contra este contrato.
+ *
+ * Persistencia: por defecto, SQLite local (fichero en DB_PATH). En Render
+ * gratis ese fichero se pierde en cada redespliegue, así que el servidor
+ * puede usar una base externa duradera **Turso (libSQL)** por su API HTTP:
+ * si hay credenciales (variables de entorno TURSO_URL / TURSO_TOKEN o las
+ * que el dueño guardó una sola vez desde la propia app), TODAS las tablas
+ * viven en Turso y la SQLite local queda aparcada. Sin credenciales, todo
+ * funciona igual que antes con la base local. Ver DESPLIEGUE.md.
  *
  * Strava (opcional): las credenciales salen de las variables de entorno
  * STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET / STRAVA_VERIFY_TOKEN o, si no
@@ -43,6 +52,15 @@ const ENV_STRAVA = {
 const STRAVA_API_BASE = (process.env.STRAVA_API_BASE || 'https://www.strava.com').replace(/\/+$/, '');
 const PUBLIC_BASE = (process.env.STRAVA_REDIRECT_URI || 'https://arabaconquista.onrender.com').replace(/\/+$/, '');
 
+// ---------------------------------------------------------------------- Turso
+// Credenciales de la base duradera (turso.tech). Configuración efectiva:
+// primero TURSO_URL / TURSO_TOKEN del entorno; si faltan, los valores que
+// el dueño guardó desde la propia app (app_config: turso_url/turso_token).
+const ENV_TURSO = {
+  url: process.env.TURSO_URL || '',
+  token: process.env.TURSO_TOKEN || '',
+};
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WINDOW_MS = 30 * DAY_MS;
 const SHIELD_MS = 7 * DAY_MS;
@@ -71,22 +89,29 @@ const TERRITORIES = [
 ];
 const TERRITORY_BY_ID = new Map(TERRITORIES.map(t => [t.id, t]));
 
-// ---------------------------------------------------------------------- base
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS users (
+// ------------------------------------------------------------- capa de datos
+// Interfaz mínima común a los dos backends (todo asíncrono):
+//   get(sql, params)  -> fila (objeto) o undefined
+//   all(sql, params)  -> array de filas
+//   run(sql, params)  -> { changes, lastInsertRowid }
+//   exec(sql)         -> una sentencia sin resultado (DDL)
+//   execMany([sql..]) -> varias sentencias DDL
+//   batch([{sql, params}..]) -> varios run en una tanda
+// El motor y las rutas solo conocen qGet/qAll/qRun, que delegan en el
+// backend activo (`store.backend`): SQLite local o Turso.
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     handle TEXT NOT NULL UNIQUE,
     pass_hash TEXT NOT NULL,
     created_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS ownership (
+  )`,
+  `CREATE TABLE IF NOT EXISTS ownership (
     league TEXT NOT NULL,
     territory_id TEXT NOT NULL,
     owner_id INTEGER NOT NULL REFERENCES users(id),
@@ -94,16 +119,16 @@ db.exec(`
     shield_until INTEGER,
     conquered_at INTEGER NOT NULL,
     PRIMARY KEY (league, territory_id)
-  );
-  CREATE TABLE IF NOT EXISTS ownership_history (
+  )`,
+  `CREATE TABLE IF NOT EXISTS ownership_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     league TEXT NOT NULL,
     territory_id TEXT NOT NULL,
     owner_id INTEGER NOT NULL REFERENCES users(id),
     from_ts INTEGER NOT NULL,
     to_ts INTEGER
-  );
-  CREATE TABLE IF NOT EXISTS activities (
+  )`,
+  `CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id),
     league TEXT NOT NULL,
@@ -113,8 +138,8 @@ db.exec(`
     avg_speed_kmh REAL NOT NULL,
     max_speed_kmh REAL NOT NULL,
     created_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS passes (
+  )`,
+  `CREATE TABLE IF NOT EXISTS passes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     activity_id INTEGER NOT NULL REFERENCES activities(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
@@ -123,15 +148,15 @@ db.exec(`
     meters_inside REAL NOT NULL,
     pace_sec_km REAL NOT NULL,
     ts INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_passes_lookup
-    ON passes (league, territory_id, user_id, ts);
-  CREATE TABLE IF NOT EXISTS app_config (
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_passes_lookup
+    ON passes (league, territory_id, user_id, ts)`,
+  `CREATE TABLE IF NOT EXISTS app_config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS strava_connections (
+  )`,
+  `CREATE TABLE IF NOT EXISTS strava_connections (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
     athlete_id INTEGER NOT NULL,
     athlete_name TEXT,
@@ -140,34 +165,186 @@ db.exec(`
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS strava_activities (
+  )`,
+  `CREATE TABLE IF NOT EXISTS strava_activities (
     strava_id INTEGER PRIMARY KEY,
     activity_id INTEGER REFERENCES activities(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
     deleted INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
-  );
-`);
-// Migraciones suaves para BDs creadas antes de Strava: origen de la actividad.
-{
-  const cols = db.prepare('PRAGMA table_info(activities)').all().map(r => r.name);
-  if (!cols.includes('source')) db.exec("ALTER TABLE activities ADD COLUMN source TEXT NOT NULL DEFAULT 'app'");
-  if (!cols.includes('external_id')) db.exec('ALTER TABLE activities ADD COLUMN external_id TEXT');
+  )`,
+];
+
+function makeLocalBackend(db) {
+  const backend = {
+    kind: 'local',
+    async get(sql, params = []) { return db.prepare(sql).get(...params); },
+    async all(sql, params = []) { return db.prepare(sql).all(...params); },
+    async run(sql, params = []) {
+      const r = db.prepare(sql).run(...params);
+      return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
+    },
+    async exec(sql) { db.exec(sql); },
+    async execMany(statements) { if (statements.length) db.exec(statements.join(';\n')); },
+    async batch(items) {
+      const out = [];
+      for (const it of items) out.push(await backend.run(it.sql, it.params || []));
+      return out;
+    },
+  };
+  return backend;
+}
+
+// Cliente mínimo de la API HTTP de Turso (libSQL), endpoint /v2/pipeline.
+function tursoHttpBase(raw) {
+  return String(raw || '').trim()
+    .replace(/^libsql:\/\//i, 'https://')
+    .replace(/^wss:\/\//i, 'https://')
+    .replace(/\/+$/, '');
+}
+function tursoEncode(v) {
+  if (v === null || v === undefined) return { type: 'null' };
+  if (typeof v === 'boolean') return { type: 'integer', value: v ? '1' : '0' };
+  if (typeof v === 'bigint') return { type: 'integer', value: v.toString() };
+  if (typeof v === 'number') {
+    return Number.isInteger(v) ? { type: 'integer', value: String(v) } : { type: 'float', value: v };
+  }
+  return { type: 'text', value: String(v) };
+}
+function tursoDecode(v) {
+  if (!v || v.type === 'null' || v.value === undefined) return null;
+  if (v.type === 'integer' || v.type === 'float') return Number(v.value);
+  return v.value; // text (y blob en base64, que no usamos)
+}
+function makeTursoBackend(rawUrl, token) {
+  const base = tursoHttpBase(rawUrl);
+  async function pipeline(requests) {
+    const res = await fetch(`${base}/v2/pipeline`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requests: [...requests, { type: 'close' }] }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`turso_http_${res.status}`);
+    const data = await res.json();
+    const out = [];
+    for (const r of data.results || []) {
+      if (r.type === 'error') {
+        throw new Error(`turso: ${r.error && r.error.message ? r.error.message : 'error desconocido'}`);
+      }
+      out.push(r.response);
+    }
+    return out;
+  }
+  async function execute(sql, params = []) {
+    const [resp] = await pipeline([{ type: 'execute', stmt: { sql, args: params.map(tursoEncode) } }]);
+    return resp.result;
+  }
+  const toRow = (cols, row) => {
+    const o = {};
+    cols.forEach((c, i) => { o[c.name] = tursoDecode(row[i]); });
+    return o;
+  };
+  const runResult = r => ({
+    changes: r.affected_row_count || 0,
+    lastInsertRowid: r.last_insert_rowid != null ? Number(r.last_insert_rowid) : 0,
+  });
+  const backend = {
+    kind: 'turso',
+    async get(sql, params = []) {
+      const r = await execute(sql, params);
+      return r.rows.length ? toRow(r.cols, r.rows[0]) : undefined;
+    },
+    async all(sql, params = []) {
+      const r = await execute(sql, params);
+      return r.rows.map(row => toRow(r.cols, row));
+    },
+    async run(sql, params = []) { return runResult(await execute(sql, params)); },
+    async exec(sql) { await execute(sql, []); },
+    async execMany(statements) {
+      if (!statements.length) return;
+      await pipeline(statements.map(sql => ({ type: 'execute', stmt: { sql, args: [] } })));
+    },
+    async batch(items) {
+      if (!items.length) return [];
+      const resps = await pipeline(items.map(it => ({
+        type: 'execute', stmt: { sql: it.sql, args: (it.params || []).map(tursoEncode) },
+      })));
+      return resps.slice(0, items.length).map(r => runResult(r.result));
+    },
+  };
+  return backend;
+}
+
+const store = { backend: null };
+const qGet = (sql, params = []) => store.backend.get(sql, params);
+const qAll = (sql, params = []) => store.backend.all(sql, params);
+const qRun = (sql, params = []) => store.backend.run(sql, params);
+
+async function initSchema(backend) {
+  await backend.execMany(SCHEMA_STATEMENTS);
+}
+// Migraciones suaves para BDs creadas antes de Strava: origen de la
+// actividad. Se detectan mirando el CREATE TABLE guardado en
+// sqlite_master, que existe igual en SQLite local y en libSQL.
+async function migrateColumns(backend) {
+  const row = await backend.get(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activities'", []);
+  const sql = row && row.sql ? String(row.sql) : '';
+  if (!sql.includes('source')) {
+    try { await backend.exec("ALTER TABLE activities ADD COLUMN source TEXT NOT NULL DEFAULT 'app'"); }
+    catch (e) { if (!/duplicate/i.test(e.message)) throw e; }
+  }
+  if (!sql.includes('external_id')) {
+    try { await backend.exec('ALTER TABLE activities ADD COLUMN external_id TEXT'); }
+    catch (e) { if (!/duplicate/i.test(e.message)) throw e; }
+  }
+}
+
+// Copia las filas de todas las tablas del backend origen al destino,
+// solo en las tablas que en el destino estén vacías (no pisa datos).
+// Sirve al pasar de la SQLite local a Turso sin perder lo ya jugado.
+const COPY_TABLES = ['users', 'sessions', 'app_config', 'ownership', 'ownership_history',
+  'activities', 'passes', 'strava_connections', 'strava_activities'];
+async function copyAllTables(from, to) {
+  for (const t of COPY_TABLES) {
+    try {
+      const target = await to.get(`SELECT COUNT(*) AS n FROM ${t}`, []);
+      if (target && Number(target.n) > 0) continue;
+      const rows = await from.all(`SELECT * FROM ${t}`, []);
+      if (!rows.length) continue;
+      const cols = Object.keys(rows[0]);
+      const sql = `INSERT INTO ${t} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
+      await to.batch(rows.map(r => ({ sql, params: cols.map(c => r[c]) })));
+      console.log(`Base de datos: copiadas ${rows.length} filas de ${t} a la base duradera`);
+    } catch (e) {
+      console.log(`Base de datos: no se pudo copiar la tabla ${t}: ${e.message}`);
+    }
+  }
 }
 
 // ------------------------------------------------- configuración de la app
 // app_config guarda ajustes que se configuran una sola vez desde la app
-// (hoy: las credenciales de Strava). Así Endika no tiene que tocar la
-// consola de Render: pega los códigos en la app y quedan aquí guardados.
-function dbConfig(key) {
-  const row = db.prepare('SELECT value FROM app_config WHERE key = ?').get(key);
-  return row ? row.value : '';
+// (las credenciales de Strava y las de Turso). Así Endika no tiene que
+// tocar la consola de Render: pega los códigos en la app y quedan aquí
+// guardados. Los valores se cachean en memoria porque stravaConfig() y
+// compañía se leen en caliente en sitios síncronos; la caché se carga al
+// arrancar y en cada cambio de backend, y setDbConfig escribe a la vez
+// en la base activa y en la caché.
+const configCache = new Map();
+async function loadConfigCache() {
+  configCache.clear();
+  const rows = await qAll('SELECT key, value FROM app_config', []);
+  for (const r of rows) configCache.set(r.key, r.value);
 }
-function setDbConfig(key, value) {
-  db.prepare(`INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?)
-              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
-    .run(key, value, Date.now());
+function dbConfig(key) {
+  return configCache.get(key) || '';
+}
+async function setDbConfig(key, value) {
+  configCache.set(key, value);
+  await qRun(`INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [key, value, Date.now()]);
 }
 // Configuración efectiva de Strava: variables de entorno primero; si no
 // hay, lo guardado en app_config. Se lee en cada uso, así un cambio en
@@ -189,15 +366,66 @@ function stravaSavedInDb() {
 function sessionSecret() {
   return process.env.SESSION_SECRET || stravaConfig().client_secret || 'arabaconquista-piloto-secreto-local';
 }
-function firstUserId() {
-  const row = db.prepare('SELECT MIN(id) AS id FROM users').get();
+async function firstUserId() {
+  const row = await qGet('SELECT MIN(id) AS id FROM users', []);
   return row ? row.id : null;
+}
+async function userCount() {
+  const row = await qGet('SELECT COUNT(*) AS n FROM users', []);
+  return row ? Number(row.n) : 0;
 }
 // ¿Puede este usuario hacer la configuración inicial de Strava? Solo el
 // primer usuario registrado (el dueño, Endika), solo si Strava aún no
 // está activo y aún no hay configuración guardada en app_config.
-function stravaCanSetup(userId) {
-  return !stravaEnabled() && !stravaSavedInDb() && firstUserId() === userId;
+async function stravaCanSetup(userId) {
+  return !stravaEnabled() && !stravaSavedInDb() && (await firstUserId()) === userId;
+}
+
+// ---------------------------------------------------------------------- Turso
+function tursoCreds() {
+  return {
+    url: ENV_TURSO.url || dbConfig('turso_url'),
+    token: ENV_TURSO.token || dbConfig('turso_token'),
+  };
+}
+function tursoActive() {
+  return !!store.backend && store.backend.kind === 'turso';
+}
+// ¿Puede este usuario configurar la base duradera? Solo el primer
+// usuario registrado (el dueño) y solo si aún no está activa.
+async function dbCanSetup(userId) {
+  return !tursoActive() && (await firstUserId()) === userId;
+}
+function validateTursoCreds(url, token) {
+  if (!url || !/^(libsql|https?|wss):\/\//i.test(url)) {
+    return 'la dirección de la base de datos no parece válida: tiene que empezar por libsql:// o https://';
+  }
+  try { new URL(tursoHttpBase(url)); } catch {
+    return 'la dirección de la base de datos no parece válida: revísala entera';
+  }
+  if (!token || token.length < 10) {
+    return 'el token de la base de datos es demasiado corto: revisa que lo has copiado entero';
+  }
+  return null;
+}
+// Conecta con Turso, crea el esquema si falta, copia los datos locales
+// que aún no estén allí y deja Turso como backend activo, en caliente.
+// Las credenciales quedan guardadas en la propia base duradera
+// (app_config) para que la configuración sea coherente tras el cambio.
+async function activateTurso(url, token) {
+  const backend = makeTursoBackend(url, token);
+  await backend.get('SELECT 1 AS uno', []); // prueba de conexión y token
+  await initSchema(backend);
+  await migrateColumns(backend);
+  if (store.backend && store.backend.kind === 'local') {
+    await copyAllTables(store.backend, backend);
+  }
+  store.backend = backend;
+  await setDbConfig('turso_url', url);
+  await setDbConfig('turso_token', token);
+  await loadConfigCache();
+  console.log('Base de datos: usando Turso (duradera); la SQLite local queda aparcada');
+  return backend;
 }
 
 // ------------------------------------------------------------------ utilidades
@@ -219,61 +447,61 @@ function verifyPassword(password, stored) {
   const actual = crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64);
   return crypto.timingSafeEqual(expected, actual);
 }
-function newSession(userId) {
+async function newSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)')
-    .run(token, userId, Date.now());
+  await qRun('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)',
+    [token, userId, Date.now()]);
   return token;
 }
 
 // Consultas de pasadas dentro de la ventana rodante de 30 días que termina en `atTs`.
-function passesInWindow(userId, league, territoryId, atTs) {
-  return db.prepare(`
+async function passesInWindow(userId, league, territoryId, atTs) {
+  return qAll(`
     SELECT pace_sec_km, ts FROM passes
     WHERE user_id = ? AND league = ? AND territory_id = ? AND ts > ? AND ts <= ?
     ORDER BY ts DESC, id DESC
-  `).all(userId, league, territoryId, atTs - WINDOW_MS, atTs);
+  `, [userId, league, territoryId, atTs - WINDOW_MS, atTs]);
 }
-function lastPaces(userId, league, territoryId, atTs, n = 3) {
-  return passesInWindow(userId, league, territoryId, atTs).slice(0, n).map(r => r.pace_sec_km);
+async function lastPaces(userId, league, territoryId, atTs, n = 3) {
+  return (await passesInWindow(userId, league, territoryId, atTs)).slice(0, n).map(r => r.pace_sec_km);
 }
 function countBeats(paces, referencePace) {
   return paces.filter(p => p < referencePace).length;
 }
 // Nº de atacantes distintos (no dueños) con pasadas en ventana: asedios abiertos.
-function openSiegeAttackers(league, territoryId, ownerId, atTs) {
-  const rows = db.prepare(`
+async function openSiegeAttackers(league, territoryId, ownerId, atTs) {
+  const rows = await qAll(`
     SELECT DISTINCT user_id FROM passes
     WHERE league = ? AND territory_id = ? AND ts > ? AND ts <= ? AND user_id <> ?
-  `).all(league, territoryId, atTs - WINDOW_MS, atTs, ownerId);
+  `, [league, territoryId, atTs - WINDOW_MS, atTs, ownerId]);
   return rows.length;
 }
 
-function getOwnership(league, territoryId) {
-  return db.prepare('SELECT * FROM ownership WHERE league = ? AND territory_id = ?')
-    .get(league, territoryId) || null;
+async function getOwnership(league, territoryId) {
+  return (await qGet('SELECT * FROM ownership WHERE league = ? AND territory_id = ?',
+    [league, territoryId])) || null;
 }
 
-function conquer(league, territoryId, userId, referencePace, atTs) {
-  const prev = getOwnership(league, territoryId);
+async function conquer(league, territoryId, userId, referencePace, atTs) {
+  const prev = await getOwnership(league, territoryId);
   if (prev) {
-    db.prepare(`UPDATE ownership_history SET to_ts = ?
-                WHERE league = ? AND territory_id = ? AND owner_id = ? AND to_ts IS NULL`)
-      .run(atTs, league, territoryId, prev.owner_id);
-    db.prepare('DELETE FROM ownership WHERE league = ? AND territory_id = ?')
-      .run(league, territoryId);
+    await qRun(`UPDATE ownership_history SET to_ts = ?
+                WHERE league = ? AND territory_id = ? AND owner_id = ? AND to_ts IS NULL`,
+      [atTs, league, territoryId, prev.owner_id]);
+    await qRun('DELETE FROM ownership WHERE league = ? AND territory_id = ?',
+      [league, territoryId]);
   }
-  db.prepare(`INSERT INTO ownership
+  await qRun(`INSERT INTO ownership
               (league, territory_id, owner_id, reference_pace_sec_km, shield_until, conquered_at)
-              VALUES (?, ?, ?, ?, ?, ?)`)
-    .run(league, territoryId, userId, referencePace, atTs + SHIELD_MS, atTs);
-  db.prepare(`INSERT INTO ownership_history (league, territory_id, owner_id, from_ts, to_ts)
-              VALUES (?, ?, ?, ?, NULL)`)
-    .run(league, territoryId, userId, atTs);
+              VALUES (?, ?, ?, ?, ?, ?)`,
+    [league, territoryId, userId, referencePace, atTs + SHIELD_MS, atTs]);
+  await qRun(`INSERT INTO ownership_history (league, territory_id, owner_id, from_ts, to_ts)
+              VALUES (?, ?, ?, ?, NULL)`,
+    [league, territoryId, userId, atTs]);
 }
 
 // ---------------------------------------------------------------------- motor
-function processPass(user, activity, pass) {
+async function processPass(user, activity, pass) {
   const base = { territory_id: pass.territory_id };
   const territory = TERRITORY_BY_ID.get(pass.territory_id);
   if (!territory) return { ...base, result: 'rejected', reason: 'territorio_desconocido' };
@@ -286,9 +514,9 @@ function processPass(user, activity, pass) {
   }
 
   const atTs = activity.started_at;
-  db.prepare(`INSERT INTO passes (activity_id, user_id, league, territory_id, meters_inside, pace_sec_km, ts)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`)
-    .run(activity.id, user.id, activity.league, pass.territory_id, pass.meters_inside, pass.pace_sec_km, atTs);
+  await qRun(`INSERT INTO passes (activity_id, user_id, league, territory_id, meters_inside, pace_sec_km, ts)
+              VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [activity.id, user.id, activity.league, pass.territory_id, pass.meters_inside, pass.pace_sec_km, atTs]);
 
   return applyPassLogic(user.id, activity.league, pass.territory_id, atTs);
 }
@@ -296,17 +524,17 @@ function processPass(user, activity, pass) {
 // Aplica las reglas de conquista con las pasadas YA guardadas en la BD (la
 // pasada que dispara la evaluación debe estar insertada). Lo usa el motor en
 // directo y también la reevaluación al borrar una actividad de Strava.
-function applyPassLogic(userId, league, territoryId, atTs) {
+async function applyPassLogic(userId, league, territoryId, atTs) {
   const base = { territory_id: territoryId };
-  const own = getOwnership(league, territoryId);
-  const myWindow = passesInWindow(userId, league, territoryId, atTs);
+  const own = await getOwnership(league, territoryId);
+  const myWindow = await passesInWindow(userId, league, territoryId, atTs);
   const myLast3 = myWindow.slice(0, 3).map(r => r.pace_sec_km);
 
   // Territorio neutral: 3 pasadas en 30 días conquistan.
   if (!own) {
     if (myWindow.length >= PASSES_TO_CONQUER) {
       const reference = median(myLast3);
-      conquer(league, territoryId, userId, reference, atTs);
+      await conquer(league, territoryId, userId, reference, atTs);
       return { ...base, result: 'conquered', reference_pace_sec_km: reference, shield_until: iso(atTs + SHIELD_MS), passes: myWindow.length };
     }
     return { ...base, result: 'pass_recorded', passes: myWindow.length, passes_needed: PASSES_TO_CONQUER };
@@ -317,8 +545,8 @@ function applyPassLogic(userId, league, territoryId, atTs) {
     if (myWindow.length >= 3) {
       const refreshed = Math.min(own.reference_pace_sec_km, median(myLast3));
       if (refreshed !== own.reference_pace_sec_km) {
-        db.prepare('UPDATE ownership SET reference_pace_sec_km = ? WHERE league = ? AND territory_id = ?')
-          .run(refreshed, league, territoryId);
+        await qRun('UPDATE ownership SET reference_pace_sec_km = ? WHERE league = ? AND territory_id = ?',
+          [refreshed, league, territoryId]);
       }
       return { ...base, result: 'defended', reference_pace_sec_km: refreshed };
     }
@@ -334,7 +562,7 @@ function applyPassLogic(userId, league, territoryId, atTs) {
   }
   if (myWindow.length >= PASSES_TO_CONQUER && beats >= BEATS_TO_STEAL) {
     const reference = median(myLast3);
-    conquer(league, territoryId, userId, reference, atTs);
+    await conquer(league, territoryId, userId, reference, atTs);
     return { ...base, result: 'stolen', ...siege, reference_pace_sec_km: reference, shield_until: iso(atTs + SHIELD_MS) };
   }
   return { ...base, result: 'siege_progress', ...siege };
@@ -344,13 +572,13 @@ function applyPassLogic(userId, league, territoryId, atTs) {
 // territorio y se «repiten» en orden cronológico las pasadas que quedan,
 // con las mismas reglas. Así el mapa refleja lo que habría pasado sin la
 // actividad borrada, sin casos especiales.
-function rebuildTerritory(league, territoryId) {
-  db.prepare('DELETE FROM ownership WHERE league = ? AND territory_id = ?').run(league, territoryId);
-  db.prepare('DELETE FROM ownership_history WHERE league = ? AND territory_id = ?').run(league, territoryId);
-  const rows = db.prepare(`
+async function rebuildTerritory(league, territoryId) {
+  await qRun('DELETE FROM ownership WHERE league = ? AND territory_id = ?', [league, territoryId]);
+  await qRun('DELETE FROM ownership_history WHERE league = ? AND territory_id = ?', [league, territoryId]);
+  const rows = await qAll(`
     SELECT user_id, ts FROM passes WHERE league = ? AND territory_id = ? ORDER BY ts ASC, id ASC
-  `).all(league, territoryId);
-  for (const row of rows) applyPassLogic(row.user_id, league, territoryId, row.ts);
+  `, [league, territoryId]);
+  for (const row of rows) await applyPassLogic(row.user_id, league, territoryId, row.ts);
 }
 
 // ------------------------------------------------------------------ validación
@@ -446,20 +674,20 @@ const StravaApi = {
   },
 };
 
-function getStravaConnection(userId) {
-  return db.prepare('SELECT * FROM strava_connections WHERE user_id = ?').get(userId) || null;
+async function getStravaConnection(userId) {
+  return (await qGet('SELECT * FROM strava_connections WHERE user_id = ?', [userId])) || null;
 }
-function saveStravaConnection(userId, tok) {
+async function saveStravaConnection(userId, tok) {
   const athlete = tok.athlete || {};
   const name = [athlete.firstname, athlete.lastname].filter(Boolean).join(' ') || null;
   const now = Date.now();
-  db.prepare(`
+  await qRun(`
     INSERT INTO strava_connections (user_id, athlete_id, athlete_name, access_token, refresh_token, expires_at, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET athlete_id = excluded.athlete_id, athlete_name = excluded.athlete_name,
       access_token = excluded.access_token, refresh_token = excluded.refresh_token,
       expires_at = excluded.expires_at, updated_at = excluded.updated_at
-  `).run(userId, athlete.id, name, tok.access_token, tok.refresh_token, tok.expires_at, now, now);
+  `, [userId, athlete.id, name, tok.access_token, tok.refresh_token, tok.expires_at, now, now]);
 }
 // Devuelve un access_token válido, refrescándolo si caduca en < 2 minutos.
 async function validStravaToken(conn) {
@@ -469,10 +697,10 @@ async function validStravaToken(conn) {
     client_id: cfg.client_id, client_secret: cfg.client_secret,
     grant_type: 'refresh_token', refresh_token: conn.refresh_token,
   });
-  db.prepare(`UPDATE strava_connections
+  await qRun(`UPDATE strava_connections
               SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?
-              WHERE user_id = ?`)
-    .run(tok.access_token, tok.refresh_token, tok.expires_at, Date.now(), conn.user_id);
+              WHERE user_id = ?`,
+    [tok.access_token, tok.refresh_token, tok.expires_at, Date.now(), conn.user_id]);
   return tok.access_token;
 }
 
@@ -545,14 +773,14 @@ async function importStravaActivity(conn, stravaId) {
   const maxKmh = act.max_speed ? Number(act.max_speed) * 3.6 : avgKmh;
 
   // Update de algo ya importado: se retira la versión anterior y se reimporta.
-  const prev = db.prepare('SELECT * FROM strava_activities WHERE strava_id = ?').get(stravaId);
-  if (prev && !prev.deleted) removeStravaActivity(stravaId);
+  const prev = await qGet('SELECT * FROM strava_activities WHERE strava_id = ?', [stravaId]);
+  if (prev && !prev.deleted) await removeStravaActivity(stravaId);
 
   const startedAt = Date.parse(act.start_date) || Date.now();
-  const info = db.prepare(`INSERT INTO activities
+  const info = await qRun(`INSERT INTO activities
     (user_id, league, started_at, duration_sec, distance_m, avg_speed_kmh, max_speed_kmh, created_at, source, external_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'strava', ?)`)
-    .run(conn.user_id, league, startedAt, moving, distance, avgKmh, maxKmh, Date.now(), `strava:${stravaId}`);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'strava', ?)`,
+    [conn.user_id, league, startedAt, moving, distance, avgKmh, maxKmh, Date.now(), `strava:${stravaId}`]);
   const activity = { id: Number(info.lastInsertRowid), league, started_at: startedAt };
   const points = decodePolyline(encoded);
   const pace = moving / distance * 1000; // s/km medio en movimiento
@@ -560,38 +788,38 @@ async function importStravaActivity(conn, stravaId) {
   for (const terr of TERRITORIES) {
     const inside = metersInsideTerritory(points, terr);
     if (inside >= MIN_METERS_INSIDE) {
-      processPass(user, activity, { territory_id: terr.id, meters_inside: Math.round(inside), pace_sec_km: pace });
+      await processPass(user, activity, { territory_id: terr.id, meters_inside: Math.round(inside), pace_sec_km: pace });
     }
   }
-  db.prepare(`INSERT INTO strava_activities (strava_id, activity_id, user_id, deleted, updated_at)
+  await qRun(`INSERT INTO strava_activities (strava_id, activity_id, user_id, deleted, updated_at)
               VALUES (?, ?, ?, 0, ?)
               ON CONFLICT(strava_id) DO UPDATE SET activity_id = excluded.activity_id,
-                user_id = excluded.user_id, deleted = 0, updated_at = excluded.updated_at`)
-    .run(stravaId, activity.id, conn.user_id, Date.now());
+                user_id = excluded.user_id, deleted = 0, updated_at = excluded.updated_at`,
+    [stravaId, activity.id, conn.user_id, Date.now()]);
   console.log(`Strava: actividad ${stravaId} importada para el usuario ${conn.user_id} (${league})`);
 }
 
 // Retira una actividad importada: borra sus pasadas y la actividad, marca el
 // enlace como borrado y reevalúa los territorios tocados (ver rebuildTerritory).
-function removeStravaActivity(stravaId) {
-  const link = db.prepare('SELECT * FROM strava_activities WHERE strava_id = ?').get(stravaId);
+async function removeStravaActivity(stravaId) {
+  const link = await qGet('SELECT * FROM strava_activities WHERE strava_id = ?', [stravaId]);
   if (!link || link.deleted || !link.activity_id) return;
-  const affected = db.prepare('SELECT DISTINCT league, territory_id FROM passes WHERE activity_id = ?').all(link.activity_id);
+  const affected = await qAll('SELECT DISTINCT league, territory_id FROM passes WHERE activity_id = ?', [link.activity_id]);
   // Primero se suelta el enlace (strava_activities.activity_id referencia a
   // activities), luego se borran pasadas y actividad, y al final se reevalúa.
-  db.prepare('UPDATE strava_activities SET deleted = 1, activity_id = NULL, updated_at = ? WHERE strava_id = ?')
-    .run(Date.now(), stravaId);
-  db.prepare('DELETE FROM passes WHERE activity_id = ?').run(link.activity_id);
-  db.prepare('DELETE FROM activities WHERE id = ?').run(link.activity_id);
-  for (const a of affected) rebuildTerritory(a.league, a.territory_id);
+  await qRun('UPDATE strava_activities SET deleted = 1, activity_id = NULL, updated_at = ? WHERE strava_id = ?',
+    [Date.now(), stravaId]);
+  await qRun('DELETE FROM passes WHERE activity_id = ?', [link.activity_id]);
+  await qRun('DELETE FROM activities WHERE id = ?', [link.activity_id]);
+  for (const a of affected) await rebuildTerritory(a.league, a.territory_id);
   console.log(`Strava: actividad ${stravaId} retirada y territorios reevaluados`);
 }
 
 async function processStravaEvent(ev) {
   if (!ev || ev.object_type !== 'activity') return;
-  const conn = db.prepare('SELECT * FROM strava_connections WHERE athlete_id = ?').get(ev.owner_id);
+  const conn = await qGet('SELECT * FROM strava_connections WHERE athlete_id = ?', [ev.owner_id]);
   if (!conn) return; // atleta sin conexión en la app: se ignora
-  if (ev.aspect_type === 'delete') { removeStravaActivity(ev.object_id); return; }
+  if (ev.aspect_type === 'delete') { await removeStravaActivity(ev.object_id); return; }
   if (ev.aspect_type === 'create' || ev.aspect_type === 'update') {
     await importStravaActivity(conn, ev.object_id);
   }
@@ -650,14 +878,14 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
-function authUser(req) {
+async function authUser(req) {
   const m = /^Bearer\s+(.+)$/.exec(req.headers.authorization || '');
   if (!m) return null;
-  const row = db.prepare(`SELECT u.id, u.handle FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(m[1]);
+  const row = await qGet(`SELECT u.id, u.handle FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`, [m[1]]);
   return row || null;
 }
-function handleOf(userId) {
-  const r = db.prepare('SELECT handle FROM users WHERE id = ?').get(userId);
+async function handleOf(userId) {
+  const r = await qGet('SELECT handle FROM users WHERE id = ?', [userId]);
   return r ? r.handle : null;
 }
 function requireLeague(url) {
@@ -688,18 +916,72 @@ const server = http.createServer(async (req, res) => {
       if (password.length < 6) return sendJson(res, 400, { error: 'password_invalida: mínimo 6 caracteres' });
 
       if (p === '/api/auth/register') {
-        if (db.prepare('SELECT id FROM users WHERE handle = ?').get(handle)) {
+        if (await qGet('SELECT id FROM users WHERE handle = ?', [handle])) {
           return sendJson(res, 409, { error: 'handle_en_uso: ese nombre ya existe, elige otro' });
         }
-        const info = db.prepare('INSERT INTO users (handle, pass_hash, created_at) VALUES (?, ?, ?)')
-          .run(handle, hashPassword(password), Date.now());
-        return sendJson(res, 201, { token: newSession(Number(info.lastInsertRowid)), handle });
+        const info = await qRun('INSERT INTO users (handle, pass_hash, created_at) VALUES (?, ?, ?)',
+          [handle, hashPassword(password), Date.now()]);
+        return sendJson(res, 201, { token: await newSession(Number(info.lastInsertRowid)), handle });
       }
-      const user = db.prepare('SELECT * FROM users WHERE handle = ?').get(handle);
-      if (!user || !verifyPassword(password, user.pass_hash)) {
+      const found = await qGet('SELECT * FROM users WHERE handle = ?', [handle]);
+      if (!found || !verifyPassword(password, found.pass_hash)) {
         return sendJson(res, 401, { error: 'credenciales_invalidas: handle o contraseña incorrectos' });
       }
-      return sendJson(res, 200, { token: newSession(user.id), handle: user.handle });
+      return sendJson(res, 200, { token: await newSession(found.id), handle: found.handle });
+    }
+
+    // ---- base de datos duradera: estado público y restauración del dueño
+    // Estado sin sesión: la app lo usa al abrir «Jugar con otros» para saber
+    // si el servidor está configurado (p. ej. tras un redespliegue de
+    // Render que haya borrado la SQLite local, la sesión guardada ya no
+    // vale y aun así hay que poder ofrecer la restauración).
+    if (req.method === 'GET' && p === '/api/db/status') {
+      return sendJson(res, 200, {
+        configured: tursoActive(),
+        users_exist: (await userCount()) > 0,
+        backend: store.backend ? store.backend.kind : 'local',
+      });
+    }
+    // Restauración del dueño SIN sesión: el móvil del dueño guarda las
+    // credenciales de Turso (y las de Strava) y las reenvía aquí cuando el
+    // servidor ha perdido su base local. Solo se acepta si el servidor
+    // está en modo local y NO existe ningún usuario registrado: en cuanto
+    // hay cuentas, este endpoint está cerrado.
+    if (req.method === 'POST' && p === '/api/db/restore') {
+      if (tursoActive()) {
+        return sendJson(res, 409, { error: 'db_ya_configurada: la base de datos duradera ya está activa en este servidor' });
+      }
+      if ((await userCount()) > 0) {
+        return sendJson(res, 403, { error: 'restauracion_no_permitida: este servidor ya tiene cuentas registradas' });
+      }
+      const body = await readBody(req);
+      const tUrl = typeof body.turso_url === 'string' ? body.turso_url.trim() : '';
+      const tToken = typeof body.turso_token === 'string' ? body.turso_token.trim() : '';
+      const vErr = validateTursoCreds(tUrl, tToken);
+      if (vErr) return sendJson(res, 400, { error: `config_invalida: ${vErr}` });
+      try {
+        await activateTurso(tUrl, tToken);
+      } catch (e) {
+        console.error('Restauración de la base de datos:', e.message);
+        return sendJson(res, 400, { error: 'config_invalida: no se pudo conectar con la base de datos: revisa la dirección y el token' });
+      }
+      console.log('Base de datos: restaurada desde la app del dueño (sin sesión, servidor sin usuarios)');
+      // Strava opcional en la misma restauración: solo si la base duradera
+      // aún no tiene configuración de Strava guardada (no se pisa).
+      const sv = body.strava && typeof body.strava === 'object' ? body.strava : null;
+      if (sv && !stravaSavedInDb() && !ENV_STRAVA.client_id) {
+        const ci = sv.client_id == null ? '' : String(sv.client_id).trim();
+        const cs = typeof sv.client_secret === 'string' ? sv.client_secret.trim() : '';
+        const vt = typeof sv.verify_token === 'string' ? sv.verify_token.trim() : '';
+        if (/^\d+$/.test(ci) && cs.length >= 8 && vt.length >= 8) {
+          await setDbConfig('strava_client_id', ci);
+          await setDbConfig('strava_client_secret', cs);
+          await setDbConfig('strava_verify_token', vt);
+          console.log('Strava: configuración restaurada junto con la base de datos; intentando la suscripción de webhook');
+          setImmediate(() => { ensureStravaSubscription().catch(e => console.error('Strava suscripción:', e.message)); });
+        }
+      }
+      return sendJson(res, 200, { ok: true, configured: true, users_exist: (await userCount()) > 0 });
     }
 
     // ---- Strava: rutas públicas (callback OAuth y webhook)
@@ -717,7 +999,7 @@ const server = http.createServer(async (req, res) => {
           code, grant_type: 'authorization_code',
         });
         if (!tok.access_token || !tok.athlete) throw new Error('respuesta_incompleta');
-        saveStravaConnection(userId, tok);
+        await saveStravaConnection(userId, tok);
         return sendHtml(res, 200, 'Strava conectado', 'Tu Strava ya está conectado con ArabaConquista. Ya puedes cerrar esta ventana y volver a la app: tus próximas salidas contarán solas.');
       } catch (e) {
         console.error('Strava callback:', e.message);
@@ -745,7 +1027,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- resto de la API: requiere token
-    const user = authUser(req);
+    const user = await authUser(req);
     if (!user) return sendJson(res, 401, { error: 'no_autorizado: falta token Bearer válido' });
 
     // ---- Strava: rutas con sesión de la app
@@ -762,7 +1044,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { url: `${STRAVA_API_BASE}/oauth/authorize?${q}` });
     }
     if (req.method === 'GET' && p === '/api/strava/status') {
-      const conn = stravaEnabled() ? getStravaConnection(user.id) : null;
+      const conn = stravaEnabled() ? await getStravaConnection(user.id) : null;
       return sendJson(res, 200, {
         enabled: stravaEnabled(),
         connected: !!conn,
@@ -770,7 +1052,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (req.method === 'POST' && p === '/api/strava/disconnect') {
-      const conn = getStravaConnection(user.id);
+      const conn = await getStravaConnection(user.id);
       if (conn) {
         try {
           const accessToken = await validStravaToken(conn);
@@ -778,7 +1060,7 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           console.log(`Strava: no se pudo revocar en Strava (se borra la conexión local igual): ${e.message}`);
         }
-        db.prepare('DELETE FROM strava_connections WHERE user_id = ?').run(user.id);
+        await qRun('DELETE FROM strava_connections WHERE user_id = ?', [user.id]);
       }
       return sendJson(res, 200, { ok: true, connected: false });
     }
@@ -790,13 +1072,13 @@ const server = http.createServer(async (req, res) => {
     // para cambiarla hay que borrar las filas strava_* de app_config a
     // mano en el servidor (ver DESPLIEGUE.md).
     if (req.method === 'GET' && p === '/api/strava/config-status') {
-      return sendJson(res, 200, { configured: stravaEnabled(), can_setup: stravaCanSetup(user.id) });
+      return sendJson(res, 200, { configured: stravaEnabled(), can_setup: await stravaCanSetup(user.id) });
     }
     if (req.method === 'POST' && p === '/api/strava/config') {
       if (stravaSavedInDb() || stravaEnabled()) {
         return sendJson(res, 409, { error: 'config_ya_guardada: Strava ya está configurado y no se puede cambiar desde la app' });
       }
-      if (!stravaCanSetup(user.id)) {
+      if (!(await stravaCanSetup(user.id))) {
         return sendJson(res, 403, { error: 'config_no_permitida: solo el primer usuario registrado (el dueño) puede activar Strava' });
       }
       const body = await readBody(req);
@@ -812,12 +1094,46 @@ const server = http.createServer(async (req, res) => {
       if (verifyToken.length < 8) {
         return sendJson(res, 400, { error: 'config_invalida: la palabra secreta tiene que tener al menos 8 caracteres' });
       }
-      setDbConfig('strava_client_id', clientId);
-      setDbConfig('strava_client_secret', clientSecret);
-      setDbConfig('strava_verify_token', verifyToken);
+      await setDbConfig('strava_client_id', clientId);
+      await setDbConfig('strava_client_secret', clientSecret);
+      await setDbConfig('strava_verify_token', verifyToken);
       console.log(`Strava: configuración guardada desde la app por el usuario ${user.id}; intentando la suscripción de webhook`);
       // En segundo plano: si Strava tarda o falla, la respuesta no se bloquea.
       setImmediate(() => { ensureStravaSubscription().catch(e => console.error('Strava suscripción:', e.message)); });
+      return sendJson(res, 200, { ok: true, configured: true });
+    }
+
+    // Configuración de la base de datos duradera (Turso) desde la propia
+    // app, espejo de la de Strava: el dueño pega una sola vez la dirección
+    // y el token de su base en turso.tech y el servidor migra el esquema,
+    // copia los datos locales y empieza a usarla en caliente. Una vez
+    // activa no se cambia desde la app.
+    if (req.method === 'GET' && p === '/api/db/config-status') {
+      return sendJson(res, 200, {
+        configured: tursoActive(),
+        can_setup: await dbCanSetup(user.id),
+        backend: store.backend ? store.backend.kind : 'local',
+      });
+    }
+    if (req.method === 'POST' && p === '/api/db/config') {
+      if (tursoActive()) {
+        return sendJson(res, 409, { error: 'db_ya_configurada: la base de datos duradera ya está activa y no se puede cambiar desde la app' });
+      }
+      if (!(await dbCanSetup(user.id))) {
+        return sendJson(res, 403, { error: 'db_config_no_permitida: solo el primer usuario registrado (el dueño) puede configurar la base de datos' });
+      }
+      const body = await readBody(req);
+      const tUrl = typeof body.turso_url === 'string' ? body.turso_url.trim() : '';
+      const tToken = typeof body.turso_token === 'string' ? body.turso_token.trim() : '';
+      const vErr = validateTursoCreds(tUrl, tToken);
+      if (vErr) return sendJson(res, 400, { error: `config_invalida: ${vErr}` });
+      try {
+        await activateTurso(tUrl, tToken);
+      } catch (e) {
+        console.error('Configuración de la base de datos:', e.message);
+        return sendJson(res, 400, { error: 'config_invalida: no se pudo conectar con la base de datos: revisa la dirección y el token' });
+      }
+      console.log(`Base de datos: configurada desde la app por el usuario ${user.id}`);
       return sendJson(res, 200, { ok: true, configured: true });
     }
 
@@ -825,21 +1141,22 @@ const server = http.createServer(async (req, res) => {
       const league = requireLeague(url);
       if (!league) return sendJson(res, 400, { error: 'liga_invalida: usa ?league=run o ?league=bike' });
       const now = Date.now();
-      const list = TERRITORIES.map(t => {
-        const own = getOwnership(league, t.id);
-        const mine = passesInWindow(user.id, league, t.id, now);
-        const attackers = own ? openSiegeAttackers(league, t.id, own.owner_id, now) : 0;
-        return {
+      const list = [];
+      for (const t of TERRITORIES) {
+        const own = await getOwnership(league, t.id);
+        const mine = await passesInWindow(user.id, league, t.id, now);
+        const attackers = own ? await openSiegeAttackers(league, t.id, own.owner_id, now) : 0;
+        list.push({
           id: t.id, name: t.name, lat: t.lat, lon: t.lon, radius_m: t.radius_m,
           status: !own ? 'neutral' : (attackers > 0 ? 'contested' : 'owned'),
-          owner_handle: own ? handleOf(own.owner_id) : null,
+          owner_handle: own ? await handleOf(own.owner_id) : null,
           reference_pace_sec_km: own ? own.reference_pace_sec_km : null,
           shield_until: own ? iso(own.shield_until) : null,
           my_passes_30d: mine.length,
           my_recent_paces: mine.slice(0, 3).map(r => r.pace_sec_km),
           open_sieges: attackers,
-        };
-      });
+        });
+      }
       return sendJson(res, 200, { league, territories: list });
     }
 
@@ -848,12 +1165,13 @@ const server = http.createServer(async (req, res) => {
       const err = validateActivity(body);
       if (err) return sendJson(res, 400, { error: err });
       const started_at = Date.parse(body.started_at);
-      const info = db.prepare(`INSERT INTO activities
+      const info = await qRun(`INSERT INTO activities
         (user_id, league, started_at, duration_sec, distance_m, avg_speed_kmh, max_speed_kmh, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(user.id, body.league, started_at, body.duration_sec, body.distance_m, body.avg_speed_kmh, body.max_speed_kmh, Date.now());
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [user.id, body.league, started_at, body.duration_sec, body.distance_m, body.avg_speed_kmh, body.max_speed_kmh, Date.now()]);
       const activity = { id: Number(info.lastInsertRowid), league: body.league, started_at };
-      const results = body.passes.map(pass => processPass(user, activity, pass || {}));
+      const results = [];
+      for (const pass of body.passes) results.push(await processPass(user, activity, pass || {}));
       return sendJson(res, 201, { activity_id: activity.id, league: body.league, results });
     }
 
@@ -863,17 +1181,17 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
       const sieges = [];
       // Los que yo ataco: territorios de otros donde tengo pasadas en ventana.
-      const attacking = db.prepare(`
+      const attacking = await qAll(`
         SELECT DISTINCT territory_id FROM passes
         WHERE user_id = ? AND league = ? AND ts > ? AND ts <= ?
-      `).all(user.id, league, now - WINDOW_MS, now);
+      `, [user.id, league, now - WINDOW_MS, now]);
       for (const { territory_id } of attacking) {
-        const own = getOwnership(league, territory_id);
+        const own = await getOwnership(league, territory_id);
         if (!own || own.owner_id === user.id) continue;
-        const mine = passesInWindow(user.id, league, territory_id, now);
+        const mine = await passesInWindow(user.id, league, territory_id, now);
         sieges.push({
           territory_id, territory_name: TERRITORY_BY_ID.get(territory_id).name, league,
-          role: 'attacker', rival_handle: handleOf(own.owner_id),
+          role: 'attacker', rival_handle: await handleOf(own.owner_id),
           passes: mine.length,
           beats: countBeats(mine.slice(0, 3).map(r => r.pace_sec_km), own.reference_pace_sec_km),
           reference_pace_sec_km: own.reference_pace_sec_km,
@@ -882,17 +1200,17 @@ const server = http.createServer(async (req, res) => {
         });
       }
       // Los que sufro como defensor: territorios míos con pasadas de otros en ventana.
-      const mineOwned = db.prepare('SELECT * FROM ownership WHERE league = ? AND owner_id = ?').all(league, user.id);
+      const mineOwned = await qAll('SELECT * FROM ownership WHERE league = ? AND owner_id = ?', [league, user.id]);
       for (const own of mineOwned) {
-        const others = db.prepare(`
+        const others = await qAll(`
           SELECT DISTINCT user_id FROM passes
           WHERE league = ? AND territory_id = ? AND ts > ? AND ts <= ? AND user_id <> ?
-        `).all(league, own.territory_id, now - WINDOW_MS, now, user.id);
+        `, [league, own.territory_id, now - WINDOW_MS, now, user.id]);
         for (const { user_id } of others) {
-          const theirs = passesInWindow(user_id, league, own.territory_id, now);
+          const theirs = await passesInWindow(user_id, league, own.territory_id, now);
           sieges.push({
             territory_id: own.territory_id, territory_name: TERRITORY_BY_ID.get(own.territory_id).name, league,
-            role: 'defender', rival_handle: handleOf(user_id),
+            role: 'defender', rival_handle: await handleOf(user_id),
             passes: theirs.length,
             beats: countBeats(theirs.slice(0, 3).map(r => r.pace_sec_km), own.reference_pace_sec_km),
             reference_pace_sec_km: own.reference_pace_sec_km,
@@ -908,21 +1226,22 @@ const server = http.createServer(async (req, res) => {
       const league = requireLeague(url);
       if (!league) return sendJson(res, 400, { error: 'liga_invalida: usa ?league=run o ?league=bike' });
       const now = Date.now();
-      const rows = db.prepare(`
+      const rows = await qAll(`
         SELECT u.handle AS handle, COUNT(*) AS territories
         FROM ownership o JOIN users u ON u.id = o.owner_id
         WHERE o.league = ? GROUP BY o.owner_id ORDER BY territories DESC, handle ASC
-      `).all(league);
-      const rankings = rows.map(r => {
-        const spells = db.prepare(`
+      `, [league]);
+      const rankings = [];
+      for (const r of rows) {
+        const spells = await qAll(`
           SELECT from_ts, to_ts FROM ownership_history h JOIN users u ON u.id = h.owner_id
           WHERE h.league = ? AND u.handle = ?
-        `).all(league, r.handle);
+        `, [league, r.handle]);
         const avg = spells.length
           ? spells.reduce((acc, s) => acc + ((s.to_ts ?? now) - s.from_ts), 0) / spells.length / DAY_MS
           : 0;
-        return { handle: r.handle, territories: r.territories, avg_days_held: Math.round(avg * 10) / 10 };
-      });
+        rankings.push({ handle: r.handle, territories: r.territories, avg_days_held: Math.round(avg * 10) / 10 });
+      }
       return sendJson(res, 200, { league, rankings });
     }
 
@@ -935,8 +1254,32 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`ArabaConquista piloto escuchando en http://${HOST}:${PORT} (BD: ${DB_PATH})`);
-  // Sin await: si Strava falla al arrancar, el servidor sigue funcionando.
-  ensureStravaSubscription();
-});
+// --------------------------------------------------------------------- arranque
+// Orden: abrir la SQLite local y su esquema, cargar la configuración
+// guardada y, si hay credenciales de Turso (entorno o guardadas), migrar
+// el esquema a Turso, copiar lo local que falte y seguir ya con Turso.
+// Si Turso falla al arrancar, se sigue con la base local y se avisa en el
+// log: el juego no se cae por la base duradera.
+async function boot() {
+  const localDb = new DatabaseSync(DB_PATH);
+  try { localDb.exec('PRAGMA journal_mode = WAL'); } catch { /* Turso no pasa por aquí */ }
+  store.backend = makeLocalBackend(localDb);
+  await initSchema(store.backend);
+  await migrateColumns(store.backend);
+  await loadConfigCache();
+  console.log(`Base de datos: SQLite local en ${DB_PATH}`);
+  const tc = tursoCreds();
+  if (tc.url && tc.token) {
+    try {
+      await activateTurso(tc.url, tc.token);
+    } catch (e) {
+      console.error(`Turso: no se pudo activar al arrancar (${e.message}); se sigue con la base local`);
+    }
+  }
+  server.listen(PORT, HOST, () => {
+    console.log(`ArabaConquista piloto escuchando en http://${HOST}:${PORT} (BD activa: ${store.backend.kind})`);
+    // Sin await: si Strava falla al arrancar, el servidor sigue funcionando.
+    ensureStravaSubscription();
+  });
+}
+boot().catch(e => { console.error('Arranque fallido:', e); process.exit(1); });
